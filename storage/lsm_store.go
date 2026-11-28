@@ -29,6 +29,9 @@ type LSMStore struct {
 
 	WAL *WAL
 
+	// compacting is true while a compaction runs, so two never overlap.
+	compacting bool
+
 	mu sync.RWMutex
 }
 
@@ -90,48 +93,48 @@ func (store *LSMStore) Close() error {
 	return nil
 }
 
+// Get returns the newest value for key. Layers are checked newest first
+// (memtable, immutable memtable, then SSTables from newest to oldest), and
+// the first layer that has an entry for the key decides the answer. If that
+// entry is a tombstone the key is deleted, and older layers are not consulted,
+// so an older value can never come back.
 func (store *LSMStore) Get(key string) ([]byte, bool) {
-
-	fmt.Println("Getting key:", key)
-
-	store.PrintStats()
-
-	// store.mu.RLock()
-
-	// defer store.mu.RUnlock()
-
-	fmt.Println("Getting key:", key)
+	store.mu.RLock()
+	defer store.mu.RUnlock()
 
 	// Check MemTable
-	value, found := store.memTable.Get(key)
-
-	fmt.Println("MemTable value:", value, found)
-
-	if found {
-		return value, true
+	if value, deleted, found := store.memTable.lookup(key); found {
+		return liveValue(value, deleted)
 	}
 
 	// Check Immutable MemTable
 	if store.immutableMemTable != nil {
-		value, found := store.immutableMemTable.Get(key)
-		if found {
-			return value, true
+		if value, deleted, found := store.immutableMemTable.lookup(key); found {
+			return liveValue(value, deleted)
 		}
 	}
 
-	// check SSTables
+	// Check SSTables, newest first
 	for _, sst := range store.sstables {
-		value, found, err := sst.Get(key)
+		entry, err := sst.lookup(key)
 		if err != nil {
 			fmt.Printf("failed to get value from sstable: %v\n", err)
 			continue
 		}
-		if found {
-			return value, true
+		if entry != nil {
+			return liveValue(entry.Value, entry.Deleted)
 		}
 	}
 
 	return nil, false
+}
+
+// liveValue turns a found entry into Get's result: a tombstone means not found.
+func liveValue(value []byte, deleted bool) ([]byte, bool) {
+	if deleted {
+		return nil, false
+	}
+	return value, true
 }
 
 func (store *LSMStore) Set(key string, value []byte) error {
@@ -229,14 +232,14 @@ func (store *LSMStore) flushImmutableMemTable() {
 	}
 
 	store.mu.Lock()
-	defer store.mu.Unlock()
-
 	store.sstables = append([]*SSTable{sstable}, store.sstables...)
-
 	store.immutableMemTable = nil
+	store.mu.Unlock()
 
 	fmt.Printf("flushed immutable memtable to sstable: %s\n", path)
 
+	// maybeCompact takes the read lock itself, so it must run after Unlock:
+	// calling it while holding the write lock deadlocks the whole store.
 	store.maybeCompact()
 }
 
@@ -273,11 +276,12 @@ func (store *LSMStore) loadSSTables() error {
 		return nil
 	}
 
-	// sort files by id
+	// Sort files by id, highest (newest) first, to match the in-memory order
+	// that Get relies on: newer tables must be checked before older ones.
 	sort.Slice(files, func(i, j int) bool {
 		idI := extractSSTableId(files[i])
 		idJ := extractSSTableId(files[j])
-		return idI < idJ // Decending order
+		return idI > idJ // Descending order
 	})
 
 	// Load SSTables Index from disk
@@ -336,11 +340,22 @@ func (store *LSMStore) PrintStats() {
 func (store *LSMStore) Compact() error {
 	store.mu.Lock()
 
-	// If there is only one sstable, nothing to compact
-	if len(store.sstables) <= 1 {
+	// Nothing to compact with one table. Skip if another compaction is running,
+	// or while a flush is in flight: that flush took a lower SSTable id than the
+	// one this compaction would get, yet holds newer data, so after a restart
+	// it would be read as older than the compacted table. The flush calls
+	// maybeCompact again when it finishes.
+	flushing := store.immutableMemTable != nil && store.immutableMemTable.IsImmutable()
+	if len(store.sstables) <= 1 || store.compacting || flushing {
 		store.mu.Unlock()
 		return nil
 	}
+	store.compacting = true
+	defer func() {
+		store.mu.Lock()
+		store.compacting = false
+		store.mu.Unlock()
+	}()
 
 	fmt.Println("Starting compaction...")
 
@@ -349,7 +364,7 @@ func (store *LSMStore) Compact() error {
 	store.nextSSTableID++
 	outputPath := fmt.Sprintf("%s/sstable-%d.db", store.dataDir, newId)
 
-	// get old sstables
+	// get old sstables (newest first)
 	oldSSTables := store.sstables
 
 	store.mu.Unlock()
@@ -367,9 +382,12 @@ func (store *LSMStore) Compact() error {
 	}
 
 	store.mu.Lock()
-	defer store.mu.Unlock()
 
-	store.sstables = []*SSTable{newSSTable}
+	// Tables flushed while compaction ran were prepended and are newer than
+	// everything compacted, so keep them in front of the compacted table.
+	// Dropping them would lose their writes, tombstones included.
+	newer := store.sstables[:len(store.sstables)-len(oldSSTables)]
+	store.sstables = append(append([]*SSTable{}, newer...), newSSTable)
 
 	for _, sst := range oldSSTables {
 		filePath := sst.FilePath()
@@ -377,6 +395,8 @@ func (store *LSMStore) Compact() error {
 		os.Remove(filePath)
 		fmt.Printf("✓ Deleted old SSTable: %s\n\n", filePath)
 	}
+
+	store.mu.Unlock()
 
 	fmt.Printf("✓ Compacted %d SSTables into %s\n\n", len(oldSSTables), newSSTablePath)
 

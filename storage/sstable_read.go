@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 	"os"
 )
 
@@ -103,12 +104,13 @@ func ReadIndex(file *os.File, footer *SSTableFooter) (map[string]int64, error) {
 	return index, nil
 }
 
-func ReadEntryAtOffset(file *os.File, offset int64) (*Entry, error) {
+// ReadEntryAtOffset reads one entry. It reads with ReadAt rather than
+// Seek+Read, so concurrent readers of the same file can't move each other's
+// file offset.
+func ReadEntryAtOffset(f *os.File, offset int64) (*Entry, error) {
 
-	_, err := file.Seek(offset, io.SeekStart)
-	if err != nil {
-		return nil, fmt.Errorf("failed to seek to entry: %v", err)
-	}
+	file := io.NewSectionReader(f, offset, math.MaxInt64-offset)
+	var err error
 
 	keyLength := uint32(0)
 	err = binary.Read(file, binary.LittleEndian, &keyLength)
@@ -191,30 +193,36 @@ func (s *SSTable) Close() error {
 	return nil
 }
 
-// Returns: value, found, error
+// Returns: value, found, error. A deleted key reports not found.
 func (s *SSTable) Get(key string) ([]byte, bool, error) {
+	entry, err := s.lookup(key)
+	if err != nil || entry == nil || entry.Deleted {
+		return nil, false, err
+	}
+	return entry.Value, true, nil
+}
+
+// lookup returns this table's entry for key, tombstones included, or nil if
+// the table has no entry for key.
+func (s *SSTable) lookup(key string) (*Entry, error) {
 	// Check Index
 	offset, exists := s.index[key]
 	if !exists {
-		return nil, false, nil
+		return nil, nil
 	}
 
 	// Read Entry at Offset
 	entry, err := ReadEntryAtOffset(s.file, offset)
 	if err != nil {
-		return nil, false, fmt.Errorf("failed to read entry: %v", err)
+		return nil, fmt.Errorf("failed to read entry: %v", err)
 	}
 
 	// Check Key (should be the same)
 	if entry.Key != key {
-		return nil, false, fmt.Errorf("Index Corruption: %s != %s", entry.Key, key)
+		return nil, fmt.Errorf("Index Corruption: %s != %s", entry.Key, key)
 	}
 
-	if entry.Deleted {
-		return nil, false, nil
-	}
-
-	return entry.Value, true, nil
+	return entry, nil
 }
 
 // NumEntries returns the number of entries in the SSTable

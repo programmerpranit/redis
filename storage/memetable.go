@@ -1,7 +1,6 @@
 package storage
 
 import (
-	"fmt"
 	"sort"
 	"sync"
 	"time"
@@ -124,9 +123,19 @@ func (mt *MemTable) Delete(key string) error {
 	return nil
 }
 
-// Get retrieves a value by key
+// Get retrieves a value by key. A deleted key reports not found.
 func (mt *MemTable) Get(key string) ([]byte, bool) {
-	fmt.Println("Getting key from MemTable:", key)
+	value, deleted, found := mt.lookup(key)
+	if !found || deleted {
+		return nil, false
+	}
+	return value, true
+}
+
+// lookup reports whether the MemTable holds an entry for key, and whether
+// that entry is a tombstone. Unlike Get, it tells "deleted here" apart from
+// "not here", which the store needs to stop searching older layers.
+func (mt *MemTable) lookup(key string) (value []byte, deleted bool, found bool) {
 	mt.mu.RLock()
 	defer mt.mu.RUnlock()
 
@@ -136,13 +145,11 @@ func (mt *MemTable) Get(key string) ([]byte, bool) {
 	})
 
 	if idx < len(mt.entries) && mt.entries[idx].Key == key {
-		if mt.entries[idx].Deleted {
-			return nil, false
-		}
-		return mt.entries[idx].Value, true
+		entry := mt.entries[idx]
+		return entry.Value, entry.Deleted, true
 	}
 
-	return nil, false
+	return nil, false, false
 }
 
 // ShouldFlush checks if MemTable has reached size limit
